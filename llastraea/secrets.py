@@ -7,14 +7,23 @@ Rules that keep false positives down:
   mentions key/token/secret/password and the value is long enough and is
   not a placeholder (see redact.is_placeholder).
 - Specific prefixes (AWS, GitHub, Slack, private keys) count on their own.
+- Unknown formats are caught heuristically: a value assigned to a
+  secret-looking name (``client_secret``, ``signingKey``, ...) whose
+  Shannon entropy is high enough to look machine-generated is flagged
+  at medium severity. Hash-shaped values (``sha256:...``, integrity
+  strings, UUIDs) and lockfiles are allowlisted, and names that point
+  at non-secrets (``password_hash``, ``token_type``, ``public_key``)
+  are never treated as secret context.
 - Output never contains a full secret value; see redact.redact_value.
 """
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import subprocess
+from collections import Counter
 
 from .models import Finding, Trial, trial_verdict
 from .redact import is_placeholder, redact_value
@@ -51,6 +60,182 @@ PATTERNS: list[tuple[str, re.Pattern, str]] = [
 ]
 
 
+# --- Entropy heuristic for unknown credential formats -------------------
+#
+# Pattern matching only catches formats it already knows. A credential
+# from a vendor with no recognisable prefix still tends to look
+# machine-generated: long, with high Shannon entropy. Entropy alone
+# would flag every hash and lockfile entry, so it only counts inside an
+# assignment to a secret-looking name, and hash-shaped values and
+# lockfiles are allowlisted. Findings are medium severity: this is a
+# suspicion to review, not a known-format match.
+
+ENTROPY_MIN_LENGTH = 20
+ENTROPY_MIN_BITS = 4.2          # bits per character, mixed alphabets
+ENTROPY_HEX_MIN_BITS = 3.5      # hex caps at 4.0; random hex sits ~3.9
+ENTROPY_MIN_DISTINCT = 12
+
+LOCKFILE_NAMES = {
+    "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock",
+    "pipfile.lock", "cargo.lock", "composer.lock", "gemfile.lock",
+    "go.sum", "uv.lock", "flake.lock", "bun.lockb",
+}
+
+# Name tokens that make an assignment secret context on their own.
+_SENSITIVE_TOKENS = {
+    "secret", "token", "password", "passwd", "pwd", "credential",
+    "credentials", "apikey", "auth", "bearer", "private", "signing",
+    "encryption", "session",
+}
+# "key" alone is too broad (cache_key, sort_key); it counts in pairs.
+_SENSITIVE_KEY_PAIRS = {
+    "api", "access", "secret", "private", "signing", "encryption",
+    "auth", "master", "license", "session",
+}
+# Name tokens that point at a non-secret even next to a sensitive word:
+# password_hash, token_type, public_key, secret_name, session_id, ...
+_NON_SECRET_TOKENS = {
+    "public", "hash", "checksum", "fingerprint", "digest", "signature",
+    "id", "uuid", "url", "uri", "endpoint", "host", "name", "type",
+    "algorithm", "algo", "length", "size", "count", "version",
+    "question", "hint", "policy", "required", "enabled", "expiry",
+    "ttl", "format", "encoding", "prefix", "suffix", "header",
+}
+
+# name = "value" | "name": 'value' | NAME=value | name: value
+_ASSIGNMENT_RE = re.compile(
+    r"""["']?([A-Za-z][A-Za-z0-9_\-]*)["']?\s*[:=]\s*"""
+    r"""(?:(["'`])((?:(?!\2).){8,}?)\2|([A-Za-z0-9_+\-./=~]{16,}))"""
+)
+
+_HASH_VALUE_RE = re.compile(
+    r"(?i)^(?:sha1|sha224|sha256|sha384|sha512|md5)[:\-][A-Za-z0-9+/=\-]+$"
+)
+_UUID_RE = re.compile(
+    r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
+_HEX_RE = re.compile(r"(?i)^[0-9a-f]+$")
+_KEYBOARD_ROWS = (
+    "qwertyuiop", "asdfghjkl", "zxcvbnm", "abcdefghijklmnopqrstuvwxyz",
+    "0123456789",
+)
+
+
+def shannon_entropy(value: str) -> float:
+    """Shannon entropy of *value* in bits per character."""
+    if not value:
+        return 0.0
+    n = len(value)
+    return -sum(
+        (count / n) * math.log2(count / n)
+        for count in Counter(value).values()
+    )
+
+
+def _name_tokens(name: str) -> list[str]:
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name)
+    return [t for t in re.split(r"[^A-Za-z0-9]+", spaced.lower()) if t]
+
+
+def _is_secret_name(name: str) -> bool:
+    tokens = _name_tokens(name)
+    if any(t in _NON_SECRET_TOKENS for t in tokens):
+        return False
+    if any(t in _SENSITIVE_TOKENS for t in tokens):
+        return True
+    return "key" in tokens and any(t in _SENSITIVE_KEY_PAIRS for t in tokens)
+
+
+def _is_allowlisted_value(value: str) -> bool:
+    """Hash-shaped and reference values that are not credentials."""
+    if _HASH_VALUE_RE.match(value) or _UUID_RE.match(value):
+        return True
+    lowered = value.lower()
+    if lowered.startswith(("http://", "https://", "data:", "sha512-")):
+        return True
+    if value.startswith(("/", "./", "../", "~", "<", "{", "$", "%")):
+        return True  # path, template, or environment reference
+    if lowered.endswith((".pem", ".key", ".crt", ".cer", ".p12")):
+        return True  # a path to a key file, not key material
+    return False
+
+
+def _looks_like_sequence(value: str) -> bool:
+    """Keyboard walks and alphabets have high entropy but no secrecy."""
+    lowered = value.lower()
+    for row in _KEYBOARD_ROWS:
+        if lowered in row or lowered in row[::-1]:
+            return True
+    codes = [ord(c) for c in lowered]
+    steps = {b - a for a, b in zip(codes, codes[1:])}
+    if len(steps) == 1 and steps.pop() in (1, -1):
+        return True
+    # Concatenated keyboard rows (qwertyuiop + asdfghjkl + ...) are not
+    # a contiguous substring of one row, but almost every adjacent pair
+    # is neighbours on a row. Random values sit far below this ratio.
+    pairs = list(zip(lowered, lowered[1:]))
+    neighbours = sum(
+        1 for a, b in pairs
+        if any(a in row and b in row
+               and abs(row.index(a) - row.index(b)) == 1
+               for row in _KEYBOARD_ROWS)
+    )
+    return bool(pairs) and neighbours / len(pairs) >= 0.6
+
+
+def looks_like_unknown_secret(value: str) -> bool:
+    """True when *value* looks machine-generated rather than chosen."""
+    if len(value) < ENTROPY_MIN_LENGTH:
+        return False
+    if any(c.isspace() for c in value) or value.isdigit():
+        return False
+    if len(set(value)) < ENTROPY_MIN_DISTINCT:
+        return False
+    if is_placeholder(value) or _is_allowlisted_value(value):
+        return False
+    if _looks_like_sequence(value):
+        return False
+    entropy = shannon_entropy(value)
+    if _HEX_RE.match(value):
+        return len(value) >= 32 and entropy >= ENTROPY_HEX_MIN_BITS
+    return entropy >= ENTROPY_MIN_BITS
+
+
+def _entropy_findings(
+    text: str, evidence_prefix: str, filename: str,
+    already_flagged: list[str],
+) -> list[Finding]:
+    if os.path.basename(filename).lower() in LOCKFILE_NAMES:
+        return []
+    findings: list[Finding] = []
+    for match in _ASSIGNMENT_RE.finditer(text):
+        name = match.group(1)
+        value = match.group(3) if match.group(3) is not None else match.group(4)
+        if not value or not _is_secret_name(name):
+            continue
+        # Unquoted values that are plain identifiers are code, not data.
+        if match.group(3) is None and not any(c.isdigit() for c in value):
+            continue
+        if value in KNOWN_EXAMPLES:
+            continue
+        # A known-format pattern already reported this value on this line.
+        if any(value in flagged or flagged in value
+               for flagged in already_flagged):
+            continue
+        if not looks_like_unknown_secret(value):
+            continue
+        findings.append(Finding(
+            "medium",
+            "Possible high-entropy secret in assignment",
+            f"{evidence_prefix}: {name} {redact_value(value)} "
+            f"(entropy {shannon_entropy(value):.2f} bits/char)",
+            "If this is a real credential, rotate it and move it out "
+            "of the project; if it is a hash or test value, rename the "
+            "variable so it does not look like a secret.",
+        ))
+    return findings
+
+
 def _is_binary(path: str) -> bool:
     try:
         with open(path, "rb") as fh:
@@ -68,8 +253,11 @@ def _iter_files(root: str):
             yield os.path.join(dirpath, name)
 
 
-def _scan_text(text: str, evidence_prefix: str) -> list[Finding]:
+def _scan_text(
+    text: str, evidence_prefix: str, filename: str = ""
+) -> list[Finding]:
     findings: list[Finding] = []
+    flagged_values: list[str] = []
     for name, pattern, severity in PATTERNS:
         for match in pattern.finditer(text):
             if name == "Private key":
@@ -86,12 +274,16 @@ def _scan_text(text: str, evidence_prefix: str) -> list[Finding]:
             if name in ("Generic API key", "Password assignment"):
                 if is_placeholder(secret):
                     continue
+            flagged_values.append(secret)
             masked = redact_value(secret)
             findings.append(Finding(
                 severity, f"Possible leaked {name.lower()}",
                 f"{evidence_prefix}: {name} {masked}",
                 "Rotate this credential and move it out of the project.",
             ))
+    findings.extend(
+        _entropy_findings(text, evidence_prefix, filename, flagged_values)
+    )
     return findings
 
 
@@ -108,7 +300,7 @@ def _scan_file(path: str, root: str) -> list[Finding]:
     rel = os.path.relpath(path, root)
     out: list[Finding] = []
     for lineno, line in enumerate(text.splitlines(), 1):
-        for finding in _scan_text(line, f"{rel}:{lineno}"):
+        for finding in _scan_text(line, f"{rel}:{lineno}", rel):
             out.append(finding)
     return out
 
@@ -129,11 +321,16 @@ def _scan_history(root: str) -> list[Finding]:
     text = proc.stdout.decode("utf-8", "ignore")[:MAX_HISTORY_BYTES]
     findings: list[Finding] = []
     current_commit = "unknown"
+    current_file = ""
     for line in text.splitlines():
         if line.startswith("commit "):
             current_commit = line.split()[1][:12]
+        elif line.startswith("+++ b/"):
+            current_file = line[6:]
         elif line.startswith("+") and not line.startswith("+++"):
-            for finding in _scan_text(line[1:], f"git history {current_commit}"):
+            for finding in _scan_text(
+                line[1:], f"git history {current_commit}", current_file
+            ):
                 findings.append(finding)
     return findings
 
@@ -156,5 +353,6 @@ def run_secrets_trial(root: str, include_history: bool = True) -> Trial:
         name="Secrets",
         verdict=trial_verdict(unique),
         findings=unique,
-        note="Files scanned; binary files and files over 1 MiB skipped.",
+        note="Files scanned; binary files and files over 1 MiB skipped. "
+        "Unknown formats are flagged by entropy in secret assignments.",
     )

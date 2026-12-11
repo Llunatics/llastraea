@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llastraea"
-version = "1.0.0"
+version = "1.1.0"
 description = "A trust court for open-source projects: secrets, dependencies, provenance, and licence trials with a verdict"
 readme = "README.md"
 requires-python = ">=3.10"

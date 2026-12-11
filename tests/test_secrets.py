@@ -96,5 +96,92 @@ class TestSecretsTrial(unittest.TestCase):
             tmp.cleanup()
 
 
+
+class TestEntropyDetection(unittest.TestCase):
+    """Unknown credential formats: entropy inside secret assignments."""
+
+    def setUp(self):
+        # Built at runtime so this file does not trip the self-scan.
+        self.unknown = "xK9m" + "Q2vLp7Rt4Zw8Nb3Hs6Yd5Fj"
+        tmp_helper = TestSecretsTrial()
+        self._project = tmp_helper._project
+
+    def _trial(self, files):
+        tmp = self._project(files)
+        try:
+            return run_secrets_trial(tmp.name, include_history=False)
+        finally:
+            tmp.cleanup()
+
+    def test_entropy_function(self):
+        from llastraea.secrets import shannon_entropy
+        self.assertEqual(shannon_entropy(""), 0.0)
+        self.assertEqual(shannon_entropy("aaaa"), 0.0)
+        self.assertAlmostEqual(shannon_entropy("ab"), 1.0)
+        self.assertGreater(shannon_entropy(self.unknown), 4.2)
+
+    def test_unknown_format_flagged_medium_and_masked(self):
+        trial = self._trial(
+            {"config.py": f"client_secret = '{self.unknown}'\n"})
+        self.assertEqual(len(trial.findings), 1)
+        finding = trial.findings[0]
+        self.assertEqual(finding.severity, "medium")
+        self.assertIn("entropy", finding.message)
+        self.assertNotIn(self.unknown, finding.evidence)
+        self.assertEqual(trial.verdict, "Caution")
+
+    def test_camel_case_json_and_env_hex(self):
+        hex_secret = "9f2ac41b" + "d807e35a6c19f04d2b7e8a51c3"
+        trial = self._trial({
+            "app.json": '{"signingKey": "' + self.unknown + '"}\n',
+            ".env": f"WEBHOOK_SECRET={hex_secret}\n",
+        })
+        self.assertEqual(len(trial.findings), 2)
+
+    def test_low_entropy_and_keyboard_walk_not_flagged(self):
+        trial = self._trial({"config.py": (
+            "client_secret = 'correcthorsebatterystaple'\n"
+            "api_secret = 'qwertyuiopasdfghjklzxcvbnm'\n"
+        )})
+        self.assertEqual(trial.findings, [])
+
+    def test_non_secret_names_not_flagged(self):
+        lines = "".join(
+            f"{name} = '{self.unknown}'\n"
+            for name in ("password_hash", "public_key", "token_type",
+                         "cache_key", "secret_name", "session_id")
+        )
+        trial = self._trial({"config.py": lines})
+        self.assertEqual(trial.findings, [])
+
+    def test_hash_shaped_values_allowlisted(self):
+        digest = "9f2ac41bd807e35a6c19f04d2b7e8a51" * 2
+        trial = self._trial({"config.py": (
+            f"api_secret = 'sha256:{digest}'\n"
+            "session_secret = '550e8400-e29b-41d4-a716-446655440000'\n"
+        )})
+        self.assertEqual(trial.findings, [])
+
+    def test_lockfile_allowlisted(self):
+        trial = self._trial({
+            "package-lock.json":
+                '{"client_secret": "' + self.unknown + '"}\n',
+        })
+        self.assertEqual(trial.findings, [])
+
+    def test_known_format_not_double_counted(self):
+        token = "ghp_" + "aB3xY9qW2zR7tU5vN8mK4pL6"
+        trial = self._trial({"config.py": f"auth_token = '{token}'\n"})
+        self.assertEqual(len(trial.findings), 1)
+        self.assertEqual(trial.findings[0].severity, "critical")
+
+    def test_env_reference_and_url_not_flagged(self):
+        trial = self._trial({"config.py": (
+            "secret = os.environ['MY_SECRET_VALUE_HERE']\n"
+            "api_secret = 'https://example.com/xK9mQ2vLp7Rt4Zw8'\n"
+        )})
+        self.assertEqual(trial.findings, [])
+
+
 if __name__ == "__main__":
     unittest.main()

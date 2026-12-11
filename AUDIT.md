@@ -1,4 +1,4 @@
-# Audit — llastraea v1.0.0
+# Audit — llastraea
 
 Audit process used here: audit → fix → re-audit → verdict. All checks
 below were run against the code in this repository.
@@ -105,10 +105,40 @@ Re-audit: 25/25 tests green in the working tree and in a fresh
 copy; self-scan 94/Trusted (only the known single-contributor and
 no-CI low findings).
 
+## Round 4 — entropy detection for unknown formats (v1.1.0, 2026-12-11)
+
+Upgrade, not an audit fix: the secrets trial no longer stops at known
+credential formats. A value assigned to a secret-looking name whose
+Shannon entropy looks machine-generated (at least 20 characters, at
+least 4.2 bits/char, or at least 32 hex characters at 3.5 bits/char)
+is flagged at medium severity, masked, with the entropy in evidence.
+
+False-positive fences, each covered by a test: non-secret names
+(`password_hash`, `public_key`, `token_type`, `cache_key`,
+`secret_name`, `session_id`), hash-shaped values (`sha256:...`,
+integrity strings, UUIDs), lockfiles by name (working tree and git
+history, via the diff's file header), URLs, paths, environment and
+template references, placeholders, keyboard walks (including
+concatenated rows, caught by an adjacency ratio), and low-entropy
+passphrases. A value already reported by a known-format pattern on
+the same line is not double-counted. Comparison lines
+(`client_secret == ...`) do not match. A 0.9 MB single-line file
+scans in about 0.1 s, so the assignment regex has no pathological
+case at the 1 MiB file cap.
+
+Field check: the secrets trial was run over every sibling repository
+in the workspace. The only entropy finding was a real Vercel OIDC
+token in a gitignored `.env.local` — a true positive in the working
+tree, not committed to history. No other repository produced an
+entropy finding.
+
+Re-audit: 34/34 tests green (25 existing + 9 new); self-scan still
+94/Trusted with no secrets findings.
+
 ## Verdict
 
-**Pass.** 25 unit tests green. Adversarial cases above pass. No secret
+**Pass.** 34 unit tests green. Adversarial cases above pass. No secret
 value leaks into text, JSON, or Markdown output in any tested case.
-Known limits are stated in the README: pattern-based secret detection
-is not proof of absence, typosquat flags are signals, and provenance
-signals describe activity, not quality.
+Known limits are stated in the README: pattern-plus-entropy secret
+detection is not proof of absence, typosquat flags are signals, and
+provenance signals describe activity, not quality.

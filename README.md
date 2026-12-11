@@ -56,7 +56,7 @@ fails the step.
 +--------------------------------------------------------------+
 
 [Secrets]  Trusted
-  Files scanned; binary files and files over 1 MiB skipped.
+  Files scanned; binary files and files over 1 MiB skipped. Unknown formats are flagged by entropy in secret assignments.
   No findings.
 
 [Dependencies]  Trusted
@@ -79,7 +79,7 @@ When output is piped, colours are disabled automatically. Use
 
 | Trial | What it checks | Skipped when |
 | --- | --- | --- |
-| Secrets | Files and git history for leaked tokens and keys, with file and line evidence. Values are masked in all output. | Never, for a local directory |
+| Secrets | Files and git history for leaked tokens and keys, with file and line evidence. Known formats match by pattern; unknown formats are flagged by Shannon entropy inside secret-looking assignments. Values are masked in all output. | Never, for a local directory |
 | Dependencies | `requirements.txt`, `pyproject.toml`, and `package.json`. Flags unpinned dependencies and names close to popular packages. | No manifest is found |
 | Provenance | Git history: last commit age, contributor count, and signed-commit ratio in a sample of up to 100 commits. | Not a git repository |
 | Licence & Hygiene | Licence detection from the licence file text, plus README and CI presence. | Never, for a local directory |
@@ -118,10 +118,13 @@ end with a deduplicated remediation checklist.
 
 ## Limitations
 
-- Secret detection is pattern-based. It catches common credential
-  formats and obvious assignments, and it will miss secrets in formats
-  it does not know. A Trusted secrets verdict is not proof that no
-  secret is present.
+- Secret detection combines known-format patterns with an entropy
+  heuristic: a long, high-entropy value assigned to a secret-looking
+  name (`client_secret`, `signingKey`, `WEBHOOK_SECRET`) is flagged at
+  medium severity even when its format is unknown. It will still miss
+  low-entropy secrets (passphrases, short PINs), secrets assigned to
+  innocuous names, and anything split or encoded beyond recognition.
+  A Trusted secrets verdict is not proof that no secret is present.
 - Typosquat detection compares names against a small list of popular
   packages. A flagged name is a signal to check, not proof of malice.
 - Outdated-package checks are not run by default. The dependencies
