@@ -175,6 +175,64 @@ class TestEntropyDetection(unittest.TestCase):
         self.assertEqual(len(trial.findings), 1)
         self.assertEqual(trial.findings[0].severity, "critical")
 
+    def test_long_single_token_line_is_not_quadratic(self):
+        # A hex blob / minified line must not hang the assignment
+        # regex: unbounded name matching backtracked at every offset
+        # (20k chars took 11 s before the fix).
+        import time
+
+        from llastraea.secrets import _scan_text
+
+        start = time.time()
+        findings = _scan_text("a" * 50000, "blob.js:1", "blob.js")
+        self.assertEqual(findings, [])
+        self.assertLess(time.time() - start, 5)
+
+    def test_concatenated_and_head_noun_names(self):
+        lines = "".join(
+            f"{name} = '{self.unknown}'\n"
+            for name in ("CLIENTSECRET", "AUTHTOKEN", "privatekey",
+                         "webhook_signature_secret")
+        )
+        trial = self._trial({"config.py": lines})
+        self.assertEqual(len(trial.findings), 4)
+        # Identifier-shaped and unrelated names stay quiet.
+        quiet = "".join(
+            f"{name} = '{self.unknown}'\n"
+            for name in ("clientsecretid", "passwordhash", "secretary",
+                         "tokenizer_config", "signature", "auth_header")
+        )
+        trial = self._trial({"config.py": quiet})
+        self.assertEqual(trial.findings, [])
+
+    def test_prefixed_hex_and_base32_flagged(self):
+        digest = "9f2ac41bd807e35a6c19f04d2b7e8a51" * 2
+        base32 = "JBSWY3DPEHPK3PXQ" + "K7M2N5R8T4W6Y3A9"
+        trial = self._trial({"config.py": (
+            f"private_key = '0x{digest}'\n"
+            f"totp_secret = '{base32}'\n"
+        )})
+        self.assertEqual(len(trial.findings), 2)
+
+    def test_bearer_header_flagged_once_and_masked(self):
+        trial = self._trial({"http.txt": (
+            f"Authorization: Bearer {self.unknown}\n"
+            "Authorization: Bearer ${TOKEN_FROM_ENV}\n"
+        )})
+        self.assertEqual(len(trial.findings), 1)
+        self.assertIn("bearer", trial.findings[0].message)
+        self.assertNotIn(self.unknown, trial.findings[0].evidence)
+
+    def test_environ_subscript_and_colon_value(self):
+        trial = self._trial({"config.py": (
+            f'os.environ["CLIENT_SECRET"] = "{self.unknown}"\n'
+            f"WEBHOOK_SECRET=abc:{self.unknown}:xyz\n"
+            f'2FA_SECRET = "{self.unknown}"\n'
+            f"--client-secret={self.unknown}\n"
+            f'_client_secret = "{self.unknown}"\n'
+        )})
+        self.assertEqual(len(trial.findings), 5)
+
     def test_env_reference_and_url_not_flagged(self):
         trial = self._trial({"config.py": (
             "secret = os.environ['MY_SECRET_VALUE_HERE']\n"

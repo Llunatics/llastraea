@@ -103,10 +103,20 @@ _NON_SECRET_TOKENS = {
 }
 
 # name = "value" | "name": 'value' | NAME=value | name: value
+# env["NAME"] = "value" also counts. The lookbehind and the bounded
+# name keep matching linear on pathological lines: without them a
+# single 20k-character token (a hex blob, a minified bundle) makes the
+# engine retry the name at every offset with full backtracking, which
+# is quadratic — 11 s at 20k characters, minutes at the 1 MiB cap.
 _ASSIGNMENT_RE = re.compile(
-    r"""["']?([A-Za-z][A-Za-z0-9_\-]*)["']?\s*[:=]\s*"""
-    r"""(?:(["'`])((?:(?!\2).){8,}?)\2|([A-Za-z0-9_+\-./=~]{16,}))"""
+    r"""(?<![A-Za-z0-9_])["']?([A-Za-z0-9_][A-Za-z0-9_\-]{0,63})["']?"""
+    r"""\s*\]?\s*[:=]\s*"""
+    r"""(?:(["'`])((?:(?!\2).){8,}?)\2|([A-Za-z0-9_+\-./=~:]{16,}))"""
 )
+
+# Authorization headers carry the credential after the scheme word,
+# with no assignment for the entropy check to anchor on.
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+([A-Za-z0-9_\-./+=~]{20,})")
 
 _HASH_VALUE_RE = re.compile(
     r"(?i)^(?:sha1|sha224|sha256|sha384|sha512|md5)[:\-][A-Za-z0-9+/=\-]+$"
@@ -137,13 +147,43 @@ def _name_tokens(name: str) -> list[str]:
     return [t for t in re.split(r"[^A-Za-z0-9]+", spaced.lower()) if t]
 
 
+# Concatenated names have no token boundary to split on:
+# CLIENTSECRET, AUTHTOKEN, privatekey, secretkey. A sensitive word
+# inside one token counts, fenced against secretary/tokenizer and
+# against identifier-shaped endings (clientsecretid, passwordhash).
+_CONCAT_SENSITIVE = (
+    "secret", "password", "passwd", "apikey", "privatekey",
+    "accesstoken", "authtoken", "signingkey", "encryptionkey",
+    "sessionkey", "masterkey", "credential",
+)
+_CONCAT_NON_SECRET = (
+    "secretary", "tokenizer", "hash", "public", "fingerprint",
+    "checksum", "digest",
+)
+
+
 def _is_secret_name(name: str) -> bool:
     tokens = _name_tokens(name)
-    if any(t in _NON_SECRET_TOKENS for t in tokens):
+    if not tokens or "public" in tokens:
+        return False
+    # The last token is the head noun: password_hash, token_type,
+    # secret_name and session_id point at non-secrets, while a
+    # non-secret word earlier does not veto a sensitive head
+    # (webhook_signature_secret is a real credential name).
+    if tokens[-1] in _NON_SECRET_TOKENS:
         return False
     if any(t in _SENSITIVE_TOKENS for t in tokens):
         return True
-    return "key" in tokens and any(t in _SENSITIVE_KEY_PAIRS for t in tokens)
+    if "key" in tokens and any(t in _SENSITIVE_KEY_PAIRS for t in tokens):
+        return True
+    for token in tokens:
+        if any(marker in token for marker in _CONCAT_NON_SECRET):
+            continue
+        if token.endswith(("id", "name", "type", "url")):
+            continue
+        if any(word in token for word in _CONCAT_SENSITIVE):
+            return True
+    return False
 
 
 def _is_allowlisted_value(value: str) -> bool:
@@ -183,9 +223,13 @@ def _looks_like_sequence(value: str) -> bool:
     return bool(pairs) and neighbours / len(pairs) >= 0.6
 
 
+ENTROPY_MAX_LENGTH = 8192  # longer is a blob, not a credential value
+ENTROPY_BASE32_MIN_BITS = 4.0  # base32 caps at 5.0; TOTP secrets sit ~4.1
+
+
 def looks_like_unknown_secret(value: str) -> bool:
     """True when *value* looks machine-generated rather than chosen."""
-    if len(value) < ENTROPY_MIN_LENGTH:
+    if not ENTROPY_MIN_LENGTH <= len(value) <= ENTROPY_MAX_LENGTH:
         return False
     if any(c.isspace() for c in value) or value.isdigit():
         return False
@@ -195,9 +239,17 @@ def looks_like_unknown_secret(value: str) -> bool:
         return False
     if _looks_like_sequence(value):
         return False
+    # 0x-prefixed hex (private keys, hashes) is still hex; the prefix
+    # must not push it into the mixed-alphabet threshold it cannot meet.
+    hex_part = value[2:] if value[:2].lower() == "0x" else value
+    if _HEX_RE.match(hex_part):
+        return (len(hex_part) >= 32
+                and shannon_entropy(hex_part) >= ENTROPY_HEX_MIN_BITS)
     entropy = shannon_entropy(value)
-    if _HEX_RE.match(value):
-        return len(value) >= 32 and entropy >= ENTROPY_HEX_MIN_BITS
+    if re.fullmatch(r"[A-Z2-7]+", value):
+        # Base32 (TOTP secrets): a 32-char sample rarely reaches the
+        # mixed-alphabet threshold even when uniformly random.
+        return len(value) >= 32 and entropy >= ENTROPY_BASE32_MIN_BITS
     return entropy >= ENTROPY_MIN_BITS
 
 
@@ -232,6 +284,24 @@ def _entropy_findings(
             "If this is a real credential, rotate it and move it out "
             "of the project; if it is a hash or test value, rename the "
             "variable so it does not look like a secret.",
+        ))
+    for match in _BEARER_RE.finditer(text):
+        value = match.group(1)
+        if value in KNOWN_EXAMPLES:
+            continue
+        if any(value in flagged or flagged in value
+               for flagged in already_flagged):
+            continue
+        if not looks_like_unknown_secret(value):
+            continue
+        findings.append(Finding(
+            "medium",
+            "Possible high-entropy bearer token",
+            f"{evidence_prefix}: Bearer {redact_value(value)} "
+            f"(entropy {shannon_entropy(value):.2f} bits/char)",
+            "If this is a real credential, rotate it and move it out "
+            "of the project; send it from a secret manager instead of "
+            "writing it into a header in source.",
         ))
     return findings
 

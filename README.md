@@ -120,8 +120,9 @@ end with a deduplicated remediation checklist.
 
 - Secret detection combines known-format patterns with an entropy
   heuristic: a long, high-entropy value assigned to a secret-looking
-  name (`client_secret`, `signingKey`, `WEBHOOK_SECRET`) is flagged at
-  medium severity even when its format is unknown. It will still miss
+  name (`client_secret`, `signingKey`, `WEBHOOK_SECRET`) or sent as a
+  Bearer token is flagged at medium severity even when its format is
+  unknown. It will still miss
   low-entropy secrets (passphrases, short PINs), secrets assigned to
   innocuous names, and anything split or encoded beyond recognition.
   A Trusted secrets verdict is not proof that no secret is present.

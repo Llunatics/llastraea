@@ -135,9 +135,53 @@ entropy finding.
 Re-audit: 34/34 tests green (25 existing + 9 new); self-scan still
 94/Trusted with no secrets findings.
 
+## Round 5 — Saturday audit of v1.1.0 (v1.1.1, 2026-12-12)
+
+Independent audit of the entropy upgrade; 5 findings, all fixed, each
+with a regression test (suite 34 → 39):
+
+1. **The assignment regex was quadratic on single-token lines.**
+   Round 4's performance claim covered a 0.9 MB line of assignments,
+   not a line that is one long token: a 20k-character hex blob took
+   11 s, so a file near the 1 MiB cap with a long minified or
+   embedded-blob line would hang the scan for minutes. The name part
+   now has a lookbehind and a 64-character bound, which keeps
+   matching linear (1M-character token: 0.08 s) while still matching
+   `2FA_SECRET`, `--client-secret=...`, and `_client_secret`.
+   Entropy checks also skip values over 8 KiB — a blob, not a
+   credential.
+2. **Concatenated names were invisible.** `CLIENTSECRET`,
+   `AUTHTOKEN`, and `privatekey` have no token boundary to split on,
+   so they never counted as secret context. A sensitive word inside
+   one token now counts, fenced against `secretary`, `tokenizer`,
+   and identifier endings (`clientsecretid`, `passwordhash` stay
+   quiet).
+3. **A non-secret word anywhere vetoed the name.**
+   `webhook_signature_secret` was dismissed because of `signature`.
+   Now only the head noun vetoes: `password_hash`, `token_type`,
+   `secret_name`, and `session_id` still point at non-secrets, while
+   a sensitive head wins.
+4. **`0x`-prefixed hex and base32 secrets missed their thresholds.**
+   A `0x` private key was judged as mixed-alphabet and could not
+   reach 4.2 bits/char; a random 32-character base32 TOTP secret
+   samples around 4.1. Both now have their own threshold, like hex
+   already did.
+5. **Bearer headers and subscript assignments were not scanned.**
+   `Authorization: Bearer <unknown>` has no assignment to anchor on,
+   and `os.environ["CLIENT_SECRET"] = "..."` did not match the
+   assignment shape; unquoted values containing `:` were truncated.
+   All three now reach the entropy check, masked like everything
+   else.
+
+Cases that passed unchanged: the full Round 2–4 adversarial set,
+self-scan 94/Trusted with no secrets findings, and a false-positive
+sweep over every sibling repository — the only medium finding is
+still the known true positive in a gitignored `.env.local`, with no
+new findings from the wider name and bearer rules.
+
 ## Verdict
 
-**Pass.** 34 unit tests green. Adversarial cases above pass. No secret
+**Pass.** 39 unit tests green. Adversarial cases above pass. No secret
 value leaks into text, JSON, or Markdown output in any tested case.
 Known limits are stated in the README: pattern-plus-entropy secret
 detection is not proof of absence, typosquat flags are signals, and
