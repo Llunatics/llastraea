@@ -1,17 +1,26 @@
 """Dependencies trial: parse manifests, flag unpinned and lookalike names.
 
-No network calls are made by default. With --check-latest the CLI may
-optionally query PyPI, but the trial itself stays offline and deterministic:
-unpinned dependencies are a supply-chain risk on their own, and a name one
-edit away from a popular package is a typosquat signal worth flagging.
+No network calls are made by default. With ``--check-latest`` the trial
+additionally asks PyPI (Python dependencies) and the npm registry
+(JavaScript dependencies) for the latest published version of each
+dependency whose manifest names a concrete version (an exact pin, a
+compatible-release clause, or an npm caret/tilde/exact range), and flags
+the ones a major or minor release behind. Only dependency names are
+sent, and only to those two registries. Unpinned dependencies are a
+supply-chain risk on their own, and a name one edit away from a popular
+package is a typosquat signal worth flagging.
 """
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import re
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 
 from .models import Finding, Trial, trial_verdict
 
@@ -155,11 +164,233 @@ def collect_dependencies(root: str) -> list[tuple[str, str, str]]:
                 continue
             for dep_name, spec in parsed:
                 out.append((dep_name, spec, rel))
-    # De-duplicate by name, keeping the first source.
-    seen: dict[str, tuple[str, str, str]] = {}
+    # De-duplicate by (ecosystem, name), keeping the first source. The
+    # same name in a Python manifest and in package.json is two
+    # different packages, so both survive.
+    seen: dict[tuple[str, str], tuple[str, str, str]] = {}
     for dep in out:
-        seen.setdefault(dep[0].lower(), dep)
+        seen.setdefault((ecosystem_of(dep[2]), dep[0].lower()), dep)
     return list(seen.values())
+
+
+def ecosystem_of(source: str) -> str:
+    """Which registry a manifest's dependencies belong to."""
+    return "npm" if os.path.basename(source) == "package.json" else "pypi"
+
+
+# ---------------------------------------------------------------------------
+# --check-latest: compare the version a manifest names against the
+# registry's latest release.
+# ---------------------------------------------------------------------------
+
+#: Hard cap on registry queries per run, so a huge manifest cannot turn
+#: the trial into an unbounded network crawl.
+MAX_LATEST_CHECKS = 100
+
+_VERSION_RE = re.compile(r"^v?\d+(?:\.\d+)*(?:[-.+][0-9A-Za-z.-]+)?$")
+
+
+def parse_version(text: str) -> tuple[int, ...] | None:
+    """Numeric release tuple of a version string, or None.
+
+    Handles a leading ``v``, a PEP 440 epoch (``1!2.0``), and drops
+    pre/post/dev/local suffixes: ``2.31.0rc1`` and ``1.0.0-beta.1``
+    both parse by their release numbers. The comparison is deliberately
+    coarse — it only has to tell major/minor lag apart.
+    """
+    text = text.strip().lower()
+    if "!" in text:
+        text = text.split("!", 1)[1]
+    match = re.match(r"^v?(\d+(?:\.\d+)*)", text)
+    if not match:
+        return None
+    return tuple(int(part) for part in match.group(1).split("."))
+
+
+def declared_version(spec: str, ecosystem: str) -> tuple[tuple[int, ...], bool] | None:
+    """The concrete version a spec names, as (release tuple, wildcard).
+
+    Only bounded specs qualify: Python ``==``/``===``/``~=`` and npm
+    exact/caret/tilde/x-ranges. An open floor (``>=2.0``) installs the
+    latest release anyway, so calling it outdated would be wrong; a
+    URL, git, file, or workspace spec has no registry version at all.
+    ``wildcard`` means the last named component is a range (``==2.*``,
+    ``1.x``, bare ``1``), so lag below it cannot be judged.
+    """
+    spec = spec.strip()
+    if not spec:
+        return None
+    if ecosystem == "pypi":
+        if "," in spec:
+            return None  # a compound range, not a pin
+        match = re.match(r"^(?:===|==|~=)\s*(\S+)$", spec)
+        if not match:
+            return None
+        version = match.group(1)
+        wildcard = version.endswith(".*")
+        if wildcard:
+            version = version[:-2]
+        parsed = parse_version(version)
+        return (parsed, wildcard) if parsed else None
+    # npm
+    if any(token in spec for token in ("||", " ", ":", "/", "latest", "*")) \
+            and not re.fullmatch(r"[\^~]?v?\d+(?:\.(?:\d+|x|X|\*)){0,2}", spec):
+        return None
+    match = re.fullmatch(
+        r"[\^~]?(v?\d+(?:\.(?:\d+|x|X|\*)){0,2})"
+        r"(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", spec)
+    if not match:
+        return None
+    parts = match.group(1).lstrip("v").split(".")
+    wildcard = len(parts) < 3
+    numeric: list[int] = []
+    for part in parts:
+        if part.lower() in ("x", "*"):
+            wildcard = True
+            break
+        numeric.append(int(part))
+    if not numeric:
+        return None
+    return tuple(numeric), wildcard
+
+
+def version_lag(declared: tuple[int, ...], wildcard: bool,
+                latest: tuple[int, ...]) -> str | None:
+    """``"major"``, ``"minor"``, or None if not a major/minor behind.
+
+    Patch-level lag is not flagged. With a wildcard declared version
+    (``==2.*``) only the components actually named are judged.
+    """
+    if latest[0] > declared[0]:
+        return "major"
+    if latest[0] < declared[0]:
+        return None
+    if wildcard and len(declared) < 2:
+        return None
+    declared_minor = declared[1] if len(declared) > 1 else 0
+    latest_minor = latest[1] if len(latest) > 1 else 0
+    if latest_minor > declared_minor:
+        return "minor"
+    return None
+
+
+class _RegistryRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects away from the two registries over HTTPS."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlparse(newurl)
+        if parsed.scheme != "https" or parsed.hostname not in (
+                "pypi.org", "registry.npmjs.org"):
+            raise urllib.error.URLError(
+                f"refusing redirect to {parsed.hostname!r}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch_latest_version(ecosystem: str, name: str,
+                         timeout: float = 5.0) -> str | None:
+    """Latest published version from PyPI/npm, or None on any failure.
+
+    Failure is never an error for the trial: offline, a private
+    package, or a registry hiccup just means "could not check".
+    """
+    if ecosystem == "pypi":
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+            return None
+        url = "https://pypi.org/pypi/{}/json".format(
+            urllib.parse.quote(name, safe=""))
+        cap = 16 * 1024 * 1024  # PyPI JSON carries every release file
+    else:
+        if not re.fullmatch(r"(@[A-Za-z0-9._-]+/)?[A-Za-z0-9._-]+", name):
+            return None
+        url = "https://registry.npmjs.org/{}/latest".format(
+            urllib.parse.quote(name, safe=""))
+        cap = 8 * 1024 * 1024  # the version document can embed a README
+    request = urllib.request.Request(url, headers={
+        "User-Agent": "llastraea (+https://github.com/Llunatics/llastraea)",
+        "Accept": "application/json",
+    })
+    try:
+        opener = urllib.request.build_opener(_RegistryRedirectHandler())
+        with opener.open(request, timeout=timeout) as response:
+            body = response.read(cap + 1)
+        if len(body) > cap:
+            return None
+        data = json.loads(body)
+        if ecosystem == "pypi":
+            version = (data.get("info") or {}).get("version")
+        else:
+            version = data.get("version")
+    except Exception:
+        return None
+    if not isinstance(version, str) or len(version) > 64 \
+            or not _VERSION_RE.match(version.strip()):
+        return None
+    return version.strip()
+
+
+def outdated_findings(
+        deps: list[tuple[str, str, str]],
+        fetcher=None) -> tuple[list[Finding], str]:
+    """Major/minor-behind findings for pinned deps, plus a summary note.
+
+    ``deps`` is (name, spec, source) as from :func:`collect_dependencies`;
+    the ecosystem comes from the source manifest. ``fetcher`` maps
+    (ecosystem, name) to a latest-version string or None and is
+    injectable so tests never touch the network.
+    """
+    if fetcher is None:
+        fetcher = fetch_latest_version
+    candidates = []
+    for name, spec, source in deps:
+        ecosystem = ecosystem_of(source)
+        declared = declared_version(spec, ecosystem)
+        if declared is not None:
+            candidates.append((name, spec, source, ecosystem, declared))
+    if not candidates:
+        return [], "Latest check: no pinned dependencies to check."
+    attempted = candidates[:MAX_LATEST_CHECKS]
+
+    def fetch(candidate):
+        try:
+            return fetcher(candidate[3], candidate[0])
+        except Exception:
+            return None
+
+    if len(attempted) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            latests = list(pool.map(fetch, attempted))
+    else:
+        latests = [fetch(attempted[0])]
+
+    findings: list[Finding] = []
+    checked = 0
+    for (name, spec, source, ecosystem, (declared, wildcard)), latest in \
+            zip(attempted, latests):
+        if not latest or len(latest) > 64 or not _VERSION_RE.match(latest):
+            continue  # registry output is untrusted; never echo it raw
+        latest_tuple = parse_version(latest)
+        if latest_tuple is None:
+            continue
+        checked += 1
+        lag = version_lag(declared, wildcard, latest_tuple)
+        if lag is None:
+            continue
+        registry = "PyPI" if ecosystem == "pypi" else "npm"
+        declared_text = ".".join(str(part) for part in declared)
+        findings.append(Finding(
+            "medium" if lag == "major" else "low",
+            f"Outdated dependency: {name} {declared_text} is a {lag} "
+            f"version behind latest {latest}",
+            f"{source}: {name} {spec} (latest {latest} on {registry})",
+            f"Review the {latest} release notes and update {name} "
+            f"in {source}.",
+        ))
+    unchecked = len(candidates) - checked
+    note = (f"Latest check: {checked} of {len(candidates)} pinned "
+            f"dependencies checked against PyPI/npm; {len(findings)} a "
+            f"major/minor version behind")
+    note += f"; {unchecked} could not be checked." if unchecked else "."
+    return findings, note
 
 
 def _manifest_found(root: str) -> bool:
@@ -174,7 +405,8 @@ def _manifest_found(root: str) -> bool:
     return False
 
 
-def run_deps_trial(root: str) -> Trial:
+def run_deps_trial(root: str, check_latest: bool = False,
+                   latest_fetcher=None) -> Trial:
     deps = collect_dependencies(root)
     if not deps:
         if _manifest_found(root):
@@ -202,6 +434,12 @@ def run_deps_trial(root: str) -> Trial:
                         f"Verify {name} is the intended package before using it.",
                     ))
                     break
-    note = f"{len(deps)} direct dependencies parsed. Outdated checks are not run offline."
+    if check_latest:
+        outdated, latest_note = outdated_findings(deps, latest_fetcher)
+        findings.extend(outdated)
+        note = f"{len(deps)} direct dependencies parsed. {latest_note}"
+    else:
+        note = (f"{len(deps)} direct dependencies parsed. Outdated checks "
+                f"are not run (pass --check-latest).")
     return Trial(name="Dependencies", verdict=trial_verdict(findings),
                  findings=findings, note=note)

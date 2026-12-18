@@ -26,7 +26,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-color", action="store_true",
                         help="Disable ANSI colours even on a TTY")
     parser.add_argument("--check-latest", action="store_true",
-                        help="Reserved for future PyPI version checks; currently a no-op note")
+                        help="Also check pinned dependencies against the "
+                             "latest PyPI/npm release and flag major/minor "
+                             "lag (sends dependency names to those "
+                             "registries; off by default, fully offline "
+                             "without it)")
     parser.add_argument("--version", action="version",
                         version=f"llastraea {__version__}")
     return parser
@@ -37,13 +41,15 @@ def main(argv: list[str] | None = None) -> int:
     use_colour = is_tty(sys.stdout) and not args.no_color
     try:
         if os.path.isdir(args.target):
-            verdict = judge_directory(args.target)
+            verdict = judge_directory(args.target,
+                                      check_latest=args.check_latest)
         elif os.path.exists(args.target):
             print(f"error: {args.target!r} is a file, pass a project directory",
                   file=sys.stderr)
             return 2
         else:
-            verdict = judge_pypi_package(args.target)
+            verdict = judge_pypi_package(args.target,
+                                         check_latest=args.check_latest)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

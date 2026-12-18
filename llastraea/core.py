@@ -7,24 +7,27 @@ import os
 import re
 import urllib.request
 
-from .deps import run_deps_trial
+from .deps import outdated_findings, parse_requirement, run_deps_trial
 from .licence import run_licence_trial
 from .models import Finding, Trial, Verdict, build_verdict, trial_verdict
 from .provenance import run_provenance_trial
 from .secrets import run_secrets_trial
 
 
-def judge_directory(root: str) -> Verdict:
+def judge_directory(root: str, check_latest: bool = False,
+                    latest_fetcher=None) -> Verdict:
     trials = [
         run_secrets_trial(root),
-        run_deps_trial(root),
+        run_deps_trial(root, check_latest=check_latest,
+                       latest_fetcher=latest_fetcher),
         run_provenance_trial(root),
         run_licence_trial(root),
     ]
     return build_verdict(os.path.abspath(root), trials)
 
 
-def judge_pypi_package(name: str) -> Verdict:
+def judge_pypi_package(name: str, check_latest: bool = False,
+                       latest_fetcher=None) -> Verdict:
     """Build a verdict from PyPI metadata only. No source is scanned."""
     url = f"https://pypi.org/pypi/{name}/json"
     request = urllib.request.Request(url, headers={"User-Agent": "llastraea/1.0"})
@@ -70,11 +73,22 @@ def judge_pypi_package(name: str) -> Verdict:
                 f"PyPI requires_dist: {dep_name}",
                 f"Pin {dep_name} to an exact version.",
             ))
+    deps_note = f"{len(requires)} dependencies declared on PyPI."
+    if check_latest:
+        declared = []
+        for req in requires:
+            parsed = parse_requirement(req) if req else None
+            if parsed:
+                declared.append((parsed[0], parsed[1],
+                                 "PyPI requires_dist"))
+        outdated, latest_note = outdated_findings(declared, latest_fetcher)
+        dep_findings.extend(outdated)
+        deps_note = f"{deps_note} {latest_note}"
     deps_trial = Trial(
         name="Dependencies",
         verdict=trial_verdict(dep_findings),
         findings=dep_findings,
-        note=f"{len(requires)} dependencies declared on PyPI.",
+        note=deps_note,
     )
     trials = [
         Trial(name="Secrets", verdict="Dismissed", findings=[],

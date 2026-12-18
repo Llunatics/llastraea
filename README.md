@@ -6,7 +6,9 @@ raw list of findings: each charge is tried on its own evidence, and the
 final score is explained by the trials behind it.
 
 llastraea is written in Python with no third-party dependencies. It works
-offline for local directories. It does not upload code anywhere.
+offline for local directories and does not upload code anywhere. The one
+opt-in exception is `--check-latest`, which sends dependency names (and
+nothing else) to PyPI and the npm registry.
 
 ## Install
 
@@ -39,6 +41,10 @@ llastraea /path/to/project --format json --output verdict.json
 
 # Markdown report
 llastraea /path/to/project --format markdown --output verdict.md
+
+# Also flag pinned dependencies a major/minor release behind the
+# latest PyPI/npm version (network; off by default)
+llastraea /path/to/project --check-latest
 ```
 
 Exit code is `0` unless the overall verdict is Guilty, in which case it
@@ -60,7 +66,7 @@ fails the step.
   No findings.
 
 [Dependencies]  Trusted
-  1 direct dependencies parsed. Outdated checks are not run offline.
+  1 direct dependencies parsed. Outdated checks are not run (pass --check-latest).
   No findings.
 
 [Provenance]  Dismissed
@@ -80,7 +86,7 @@ When output is piped, colours are disabled automatically. Use
 | Trial | What it checks | Skipped when |
 | --- | --- | --- |
 | Secrets | Files and git history for leaked tokens and keys, with file and line evidence. Known formats match by pattern; unknown formats are flagged by Shannon entropy inside secret-looking assignments. Values are masked in all output. | Never, for a local directory |
-| Dependencies | `requirements.txt`, `pyproject.toml`, and `package.json`. Flags unpinned dependencies and names close to popular packages. | No manifest is found |
+| Dependencies | `requirements.txt`, `pyproject.toml`, and `package.json`. Flags unpinned dependencies and names close to popular packages. With `--check-latest`, also flags pinned dependencies a major (medium) or minor (low) release behind the latest PyPI/npm version. | No manifest is found |
 | Provenance | Git history: last commit age, contributor count, and signed-commit ratio in a sample of up to 100 commits. | Not a git repository |
 | Licence & Hygiene | Licence detection from the licence file text, plus README and CI presence. | Never, for a local directory |
 
@@ -128,9 +134,15 @@ end with a deduplicated remediation checklist.
   A Trusted secrets verdict is not proof that no secret is present.
 - Typosquat detection compares names against a small list of popular
   packages. A flagged name is a signal to check, not proof of malice.
-- Outdated-package checks are not run by default. The dependencies
-  trial reports what is pinned and what is not; it does not query a
-  registry unless a future `--check-latest` implementation is used.
+- Outdated-package checks run only with `--check-latest`. They compare
+  the version a manifest names — an exact pin, a compatible-release
+  clause (`~=`), or an npm caret/tilde/exact range — against the latest
+  registry release, and flag major/minor lag only; patch lag is not
+  reported. Open ranges (`>=2.0`, `*`) are skipped because they install
+  newer releases anyway, so the check says nothing about what a
+  lockfile actually resolved. A dependency that cannot be checked
+  (offline, private package, registry error) is counted in the trial
+  note, never flagged. At most 100 registry queries are made per run.
 - Provenance signals describe activity, not quality. A quiet project
   can be sound, and a busy one can be unsafe.
 - For a PyPI package name, only metadata is available. The secrets
@@ -145,6 +157,10 @@ end with a deduplicated remediation checklist.
 - Binary files and files over 1 MiB are skipped during the secrets
   scan, as are `.git`, `__pycache__`, `node_modules`, and virtual
   environments. Git history scanning is capped at 5 MiB of diff output.
+- `--check-latest` sends only dependency names, only to `pypi.org` and
+  `registry.npmjs.org` over HTTPS; redirects elsewhere are refused,
+  responses are size-capped, and a registry version string is validated
+  before it can appear in output.
 - Known vendor documentation examples, such as
   `AKIAIOSFODNN7EXAMPLE`, are not flagged.
 

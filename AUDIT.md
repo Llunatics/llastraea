@@ -179,9 +179,43 @@ sweep over every sibling repository — the only medium finding is
 still the known true positive in a gitignored `.env.local`, with no
 new findings from the wider name and bearer rules.
 
+## Round 6 — `--check-latest` implemented (v1.2.0, 2026-12-18)
+
+Upgrade, not an audit fix: the flag that Round 3 documented as a no-op
+now works. With `--check-latest`, the dependencies trial asks PyPI
+(Python manifests) and the npm registry (`package.json`) for the latest
+release of each dependency whose spec names a concrete version — Python
+`==`/`===`/`~=`, npm exact/caret/tilde/x-ranges — and flags major lag
+at medium severity and minor lag at low. Patch lag is not reported.
+Open ranges (`>=2.0`, `*`, `latest`) and URL/git/file/workspace specs
+are never queried: they install newer releases anyway, so an
+"outdated" verdict on them would be wrong. The same check runs over
+`requires_dist` in PyPI-package mode.
+
+Fences, each covered by a test (suite 39 → 54, fetcher injected so no
+test touches the network): the default run makes no registry calls at
+all; a fetch failure, a private package, or a garbage registry version
+counts as "could not be checked" in the trial note, never as a finding;
+registry version strings are validated before they can reach output
+(a version carrying ESC bytes is rejected, not echoed); dependency
+names are validated and URL-quoted, redirects off `pypi.org` /
+`registry.npmjs.org` or down to plain HTTP are refused, responses are
+size-capped (16 MiB PyPI, 8 MiB npm), each query times out at 5 s, and
+at most 100 queries are made per run (8 in parallel, output order
+unchanged). Wildcard pins (`==2.*`, `1.x`) are judged only on the
+components they name. De-duplication is now per ecosystem, so the same
+name in a Python manifest and in `package.json` is checked against
+both registries instead of silently dropping one.
+
+Live check against the real registries: a fixture pinning
+`requests==2.31.0`, `react ^17.0.2`, and `lodash 4.17.21` (plus an
+open `flask>=3.0`, correctly not queried) reported all three behind —
+react a major version, requests and lodash a minor — with the current
+latest versions from PyPI and npm. Self-scan unchanged at 94/Trusted.
+
 ## Verdict
 
-**Pass.** 39 unit tests green. Adversarial cases above pass. No secret
+**Pass.** 54 unit tests green. Adversarial cases above pass. No secret
 value leaks into text, JSON, or Markdown output in any tested case.
 Known limits are stated in the README: pattern-plus-entropy secret
 detection is not proof of absence, typosquat flags are signals, and
