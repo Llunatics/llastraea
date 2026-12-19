@@ -38,9 +38,11 @@ class TestVersionParsing(unittest.TestCase):
         self.assertIsNone(parse_version(""))
 
     def test_declared_version_python(self):
-        self.assertEqual(declared_version("==2.31.0", "pypi"), ((2, 31, 0), False))
+        self.assertEqual(declared_version("==2.31.0", "pypi"), ((2, 31, 0), True))
         self.assertEqual(declared_version("~=2.31", "pypi"), ((2, 31), False))
-        self.assertEqual(declared_version("==2.*", "pypi"), ((2,), True))
+        self.assertEqual(declared_version("==2.*", "pypi"), ((2,), False))
+        self.assertEqual(declared_version("==2.31.*", "pypi"), ((2, 31), True))
+        self.assertEqual(declared_version("~=2.31.0", "pypi"), ((2, 31, 0), True))
         # Open floors and compound ranges install newer releases anyway.
         self.assertIsNone(declared_version(">=2.0", "pypi"))
         self.assertIsNone(declared_version(">=2.0,<3.0", "pypi"))
@@ -49,23 +51,31 @@ class TestVersionParsing(unittest.TestCase):
 
     def test_declared_version_npm(self):
         self.assertEqual(declared_version("^1.2.3", "npm"), ((1, 2, 3), False))
-        self.assertEqual(declared_version("~1.2.3", "npm"), ((1, 2, 3), False))
-        self.assertEqual(declared_version("1.2.3", "npm"), ((1, 2, 3), False))
-        self.assertEqual(declared_version("1.x", "npm"), ((1,), True))
-        self.assertEqual(declared_version("1", "npm"), ((1,), True))
+        self.assertEqual(declared_version("^0.2.3", "npm"), ((0, 2, 3), True))
+        self.assertEqual(declared_version("~1.2.3", "npm"), ((1, 2, 3), True))
+        self.assertEqual(declared_version("~1", "npm"), ((1,), False))
+        self.assertEqual(declared_version("1.2.3", "npm"), ((1, 2, 3), True))
+        self.assertEqual(declared_version("=1.2.3", "npm"), ((1, 2, 3), True))
+        self.assertEqual(declared_version("1.2.x", "npm"), ((1, 2), True))
+        self.assertEqual(declared_version("1.x", "npm"), ((1,), False))
+        self.assertEqual(declared_version("1", "npm"), ((1,), False))
         for spec in ("*", "latest", ">=1.2.3", "^1.2.3 || ^2.0.0",
                      "file:../local", "git+https://example.com/x.git",
                      "workspace:*", "npm:other@1.0.0"):
             self.assertIsNone(declared_version(spec, "npm"), spec)
 
     def test_version_lag(self):
+        # minor_bound=True: exact pin, ~1.2.3, ~=2.31.0, ^0.2.3.
+        self.assertEqual(version_lag((1, 2, 3), True, (2, 0, 0)), "major")
+        self.assertEqual(version_lag((1, 2, 3), True, (1, 3, 0)), "minor")
+        self.assertIsNone(version_lag((1, 2, 3), True, (1, 2, 9)))  # patch
+        self.assertIsNone(version_lag((1, 2, 3), True, (1, 2, 3)))
+        self.assertIsNone(version_lag((2, 0, 0), True, (1, 9, 9)))  # ahead
+        # minor_bound=False: ^1.2.3, ~=2.31, ==2.* already install the
+        # newest minor, so only major lag counts.
         self.assertEqual(version_lag((1, 2, 3), False, (2, 0, 0)), "major")
-        self.assertEqual(version_lag((1, 2, 3), False, (1, 3, 0)), "minor")
-        self.assertIsNone(version_lag((1, 2, 3), False, (1, 2, 9)))  # patch
-        self.assertIsNone(version_lag((1, 2, 3), False, (1, 2, 3)))
-        self.assertIsNone(version_lag((2, 0, 0), False, (1, 9, 9)))  # ahead
-        self.assertEqual(version_lag((2,), True, (3, 0, 0)), "major")
-        self.assertIsNone(version_lag((2,), True, (2, 9, 0)))  # wildcard
+        self.assertIsNone(version_lag((1, 2, 3), False, (1, 9, 0)))
+        self.assertIsNone(version_lag((2,), False, (2, 9, 0)))
 
 
 class TestOutdatedFindings(unittest.TestCase):
@@ -209,6 +219,93 @@ class TestCliWiring(unittest.TestCase):
                                    return_value=verdict) as judge:
                 cli.main([tmp, "--format", "json"])
             judge.assert_called_once_with(tmp, check_latest=False)
+
+
+class TestSaturdayAuditRegressions(unittest.TestCase):
+    """Round 7 (2026-12-19): range semantics and hostile manifests."""
+
+    def test_ranges_that_float_across_minors_not_flagged_minor(self):
+        # ~=2.31 is ==2.* and ^17.0.2 is <18.0.0: both already install
+        # the newest minor, so a newer minor is not outdatedness.
+        deps = [
+            ("requests", "~=2.31", "requirements.txt"),
+            ("react", "^17.0.2", "package.json"),
+            ("flask", "~=3.0.0", "requirements.txt"),   # ==3.0.*: bound
+            ("vue", "~3.4.0", "package.json"),          # <3.5.0: bound
+            ("lodash", "^0.2.3", "package.json"),       # <0.3.0: bound
+        ]
+        fetcher = fake_fetcher({
+            ("pypi", "requests"): "2.34.2",
+            ("npm", "react"): "17.5.0",
+            ("pypi", "flask"): "3.1.0",
+            ("npm", "vue"): "3.5.0",
+            ("npm", "lodash"): "0.3.0",
+        })
+        findings, _ = outdated_findings(deps, fetcher)
+        flagged = {f.message.split(": ")[1].split(" ")[0] for f in findings}
+        self.assertEqual(flagged, {"flask", "vue", "lodash"})
+
+    def test_huge_version_component_does_not_crash(self):
+        huge = "9" * 5000
+        self.assertIsNone(parse_version(huge + ".0"))
+        self.assertIsNone(declared_version(f"=={huge}.0", "pypi"))
+        self.assertIsNone(declared_version(f"^{huge}.0.0", "npm"))
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "requirements.txt"), "w") as fh:
+                fh.write(f"requests=={huge}.0\nflask==3.0.0\n")
+            fetcher = fake_fetcher({("pypi", "flask"): "4.0.0"})
+            trial = run_deps_trial(tmp, check_latest=True,
+                                   latest_fetcher=fetcher)
+            self.assertTrue(any("flask" in f.message
+                                for f in trial.findings))
+
+    def test_parenthesised_requires_dist_pin_is_checked(self):
+        from llastraea.deps import parse_requirement
+        self.assertEqual(parse_requirement("requests (==2.31.0)"),
+                         ("requests", "==2.31.0"))
+        self.assertEqual(
+            parse_requirement("requests (==2.31.0) ; python_version>'3.8'"),
+            ("requests", "==2.31.0"))
+
+    def test_pin_in_submanifest_not_hidden_by_open_range(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "requirements.txt"), "w") as fh:
+                fh.write("requests>=2.0\n")
+            os.mkdir(os.path.join(tmp, "sub"))
+            with open(os.path.join(tmp, "sub", "requirements.txt"),
+                      "w") as fh:
+                fh.write("requests==2.31.0\n")
+            fetcher = fake_fetcher({("pypi", "requests"): "3.0.0"})
+            trial = run_deps_trial(tmp, check_latest=True,
+                                   latest_fetcher=fetcher)
+            self.assertTrue(any(f.message.startswith("Outdated")
+                                for f in trial.findings))
+
+    def test_slow_drip_body_hits_total_deadline(self):
+        import time
+
+        from llastraea.deps import _read_capped
+
+        class Drip:
+            def read(self, size):
+                time.sleep(0.05)
+                return b"x"
+
+        start = time.monotonic()
+        self.assertIsNone(_read_capped(Drip(), cap=10**6, deadline=0.12))
+        self.assertLess(time.monotonic() - start, 1.0)
+
+        class Body:
+            def __init__(self, data):
+                self.data = data
+
+            def read(self, size):
+                chunk, self.data = self.data[:size], self.data[size:]
+                return chunk
+
+        self.assertEqual(_read_capped(Body(b"hello"), cap=10, deadline=5),
+                         b"hello")
+        self.assertIsNone(_read_capped(Body(b"x" * 20), cap=10, deadline=5))
 
 
 if __name__ == "__main__":

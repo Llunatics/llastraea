@@ -18,6 +18,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -78,6 +79,10 @@ def parse_requirement(line: str) -> tuple[str, str] | None:
     spec = match.group(2).strip()
     # Strip environment markers and trailing comments.
     spec = spec.split(";")[0].strip()
+    # Legacy parenthesised form from PyPI requires_dist:
+    # ``requests (==2.31.0)`` names the same pin as ``requests==2.31.0``.
+    if spec.startswith("(") and spec.endswith(")"):
+        spec = spec[1:-1].strip()
     return name, spec
 
 
@@ -164,12 +169,20 @@ def collect_dependencies(root: str) -> list[tuple[str, str, str]]:
                 continue
             for dep_name, spec in parsed:
                 out.append((dep_name, spec, rel))
-    # De-duplicate by (ecosystem, name), keeping the first source. The
-    # same name in a Python manifest and in package.json is two
-    # different packages, so both survive.
+    # De-duplicate by (ecosystem, name). The same name in a Python
+    # manifest and in package.json is two different packages, so both
+    # survive. Within one ecosystem, a spec that names a concrete
+    # version wins over an open range: walk order must not let a
+    # ``requests>=2.0`` in one manifest hide a ``requests==2.31.0``
+    # pin in another from the outdated check.
     seen: dict[tuple[str, str], tuple[str, str, str]] = {}
     for dep in out:
-        seen.setdefault((ecosystem_of(dep[2]), dep[0].lower()), dep)
+        key = (ecosystem_of(dep[2]), dep[0].lower())
+        existing = seen.get(key)
+        if existing is None or (
+                declared_version(existing[1], key[0]) is None
+                and declared_version(dep[1], key[0]) is not None):
+            seen[key] = dep
     return list(seen.values())
 
 
@@ -204,18 +217,30 @@ def parse_version(text: str) -> tuple[int, ...] | None:
     match = re.match(r"^v?(\d+(?:\.\d+)*)", text)
     if not match:
         return None
-    return tuple(int(part) for part in match.group(1).split("."))
+    parts = match.group(1).split(".")
+    # A manifest is untrusted input: a component with thousands of
+    # digits would raise ValueError from int() (the 4300-digit limit)
+    # and abort the whole scan. No real release component is longer
+    # than ten digits.
+    if any(len(part) > 10 for part in parts):
+        return None
+    return tuple(int(part) for part in parts)
 
 
 def declared_version(spec: str, ecosystem: str) -> tuple[tuple[int, ...], bool] | None:
-    """The concrete version a spec names, as (release tuple, wildcard).
+    """The concrete version a spec names, as (release tuple, minor_bound).
 
     Only bounded specs qualify: Python ``==``/``===``/``~=`` and npm
     exact/caret/tilde/x-ranges. An open floor (``>=2.0``) installs the
     latest release anyway, so calling it outdated would be wrong; a
     URL, git, file, or workspace spec has no registry version at all.
-    ``wildcard`` means the last named component is a range (``==2.*``,
-    ``1.x``, bare ``1``), so lag below it cannot be judged.
+
+    ``minor_bound`` says whether the spec actually prevents installing
+    a newer minor release. ``~=2.31`` (``==2.*``) and ``^17.0.2``
+    (``<18.0.0``) install the latest minor in their major, so minor
+    lag against them is not outdatedness; ``~=2.31.0`` (``==2.31.*``),
+    ``~1.2.3`` (``<1.3.0``), and ``^0.2.3`` (``<0.3.0``) are bound at
+    the minor. Every bounded spec here prevents the next major.
     """
     spec = spec.strip()
     if not spec:
@@ -223,49 +248,69 @@ def declared_version(spec: str, ecosystem: str) -> tuple[tuple[int, ...], bool] 
     if ecosystem == "pypi":
         if "," in spec:
             return None  # a compound range, not a pin
-        match = re.match(r"^(?:===|==|~=)\s*(\S+)$", spec)
+        match = re.match(r"^(===|==|~=)\s*(\S+)$", spec)
         if not match:
             return None
-        version = match.group(1)
+        operator, version = match.group(1), match.group(2)
         wildcard = version.endswith(".*")
         if wildcard:
             version = version[:-2]
         parsed = parse_version(version)
-        return (parsed, wildcard) if parsed else None
+        if not parsed:
+            return None
+        if operator == "~=":
+            # ~=V.N allows ==V.*; ~=V.N.P allows only ==V.N.*.
+            minor_bound = len(parsed) >= 3
+        else:
+            # ==V.* floats across minors; ==V.N.* and exact pins do not.
+            minor_bound = not wildcard or len(parsed) >= 2
+        return parsed, minor_bound
     # npm
     if any(token in spec for token in ("||", " ", ":", "/", "latest", "*")) \
-            and not re.fullmatch(r"[\^~]?v?\d+(?:\.(?:\d+|x|X|\*)){0,2}", spec):
+            and not re.fullmatch(r"[\^~=]?v?\d+(?:\.(?:\d+|x|X|\*)){0,2}", spec):
         return None
     match = re.fullmatch(
-        r"[\^~]?(v?\d+(?:\.(?:\d+|x|X|\*)){0,2})"
+        r"([\^~=]?)(v?\d+(?:\.(?:\d+|x|X|\*)){0,2})"
         r"(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", spec)
     if not match:
         return None
-    parts = match.group(1).lstrip("v").split(".")
-    wildcard = len(parts) < 3
+    operator = match.group(1)
+    parts = match.group(2).lstrip("v").split(".")
     numeric: list[int] = []
     for part in parts:
         if part.lower() in ("x", "*"):
-            wildcard = True
             break
+        if len(part) > 10:  # see parse_version: untrusted manifest
+            return None
         numeric.append(int(part))
     if not numeric:
         return None
-    return tuple(numeric), wildcard
+    if operator == "^":
+        # ^V[.N[.P]] floats across minors for V >= 1; ^0.N.P is bound
+        # at the minor (<0.(N+1).0); bare ^0 floats, ^0.0 is bound.
+        minor_bound = numeric[0] == 0 and len(numeric) >= 2
+    elif operator == "~":
+        # ~V floats across minors (<(V+1).0.0); ~V.N[.P] is bound.
+        minor_bound = len(numeric) >= 2
+    else:
+        # Exact (=V.N.P, V.N.P) and x-ranges: V / V.x float across
+        # minors, V.N.x is bound at the minor.
+        minor_bound = len(numeric) >= 2
+    return tuple(numeric), minor_bound
 
 
-def version_lag(declared: tuple[int, ...], wildcard: bool,
+def version_lag(declared: tuple[int, ...], minor_bound: bool,
                 latest: tuple[int, ...]) -> str | None:
     """``"major"``, ``"minor"``, or None if not a major/minor behind.
 
-    Patch-level lag is not flagged. With a wildcard declared version
-    (``==2.*``) only the components actually named are judged.
+    Patch-level lag is not flagged. Minor lag only counts when the
+    spec is bound at the minor (see :func:`declared_version`): a caret
+    or ``~=V.N`` range already installs the newest minor, so flagging
+    it would be a false positive.
     """
     if latest[0] > declared[0]:
         return "major"
-    if latest[0] < declared[0]:
-        return None
-    if wildcard and len(declared) < 2:
+    if latest[0] < declared[0] or not minor_bound:
         return None
     declared_minor = declared[1] if len(declared) > 1 else 0
     latest_minor = latest[1] if len(latest) > 1 else 0
@@ -284,6 +329,27 @@ class _RegistryRedirectHandler(urllib.request.HTTPRedirectHandler):
             raise urllib.error.URLError(
                 f"refusing redirect to {parsed.hostname!r}")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _read_capped(response, cap: int, deadline: float) -> bytes | None:
+    """Read at most ``cap`` bytes within ``deadline`` seconds total.
+
+    The socket timeout alone is per-recv: a slow-drip body (a byte
+    every few seconds) would hold the query open indefinitely. Chunked
+    reads against a monotonic deadline bound the whole body; exceeding
+    either the size cap or the deadline returns None.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    end = time.monotonic() + deadline
+    while True:
+        chunk = response.read(min(65536, cap + 1 - total))
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > cap or time.monotonic() > end:
+            return None
 
 
 def fetch_latest_version(ecosystem: str, name: str,
@@ -312,8 +378,8 @@ def fetch_latest_version(ecosystem: str, name: str,
     try:
         opener = urllib.request.build_opener(_RegistryRedirectHandler())
         with opener.open(request, timeout=timeout) as response:
-            body = response.read(cap + 1)
-        if len(body) > cap:
+            body = _read_capped(response, cap, deadline=timeout * 6)
+        if body is None:
             return None
         data = json.loads(body)
         if ecosystem == "pypi":
@@ -364,7 +430,7 @@ def outdated_findings(
 
     findings: list[Finding] = []
     checked = 0
-    for (name, spec, source, ecosystem, (declared, wildcard)), latest in \
+    for (name, spec, source, ecosystem, (declared, minor_bound)), latest in \
             zip(attempted, latests):
         if not latest or len(latest) > 64 or not _VERSION_RE.match(latest):
             continue  # registry output is untrusted; never echo it raw
@@ -372,7 +438,7 @@ def outdated_findings(
         if latest_tuple is None:
             continue
         checked += 1
-        lag = version_lag(declared, wildcard, latest_tuple)
+        lag = version_lag(declared, minor_bound, latest_tuple)
         if lag is None:
             continue
         registry = "PyPI" if ecosystem == "pypi" else "npm"

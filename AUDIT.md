@@ -213,9 +213,56 @@ open `flask>=3.0`, correctly not queried) reported all three behind —
 react a major version, requests and lodash a minor — with the current
 latest versions from PyPI and npm. Self-scan unchanged at 94/Trusted.
 
+## Round 7 — Saturday audit of v1.2.0 (v1.2.1, 2026-12-19)
+
+Independent audit of the `--check-latest` upgrade; 6 findings, all
+fixed, each with a regression test (suite 54 → 59):
+
+1. **Minor-lag false positives for ranges that float across minors.**
+   `~=2.31` is `==2.*` and `^17.0.2` is `<18.0.0` — both already
+   install the newest minor in their major, yet a newer minor was
+   flagged as outdated. `declared_version` now reports whether the
+   spec is bound at the minor (`==2.31.0`, `~=2.31.0`, `==2.31.*`,
+   `~1.2.3`, `^0.2.3`, `1.2.x` are; `~=2.31`, `^17.0.2`, `==2.*`,
+   `~1`, `1.x` are not), and minor lag is only judged for bound
+   specs. Major lag is unchanged: every bounded spec prevents the
+   next major. Live re-check: `requests~=2.31` no longer flagged
+   against 2.34.x, `react ^17.0.2` still major-behind 19.3.1,
+   `flask==3.0.0` still minor-behind 3.1.3.
+2. **A hostile manifest aborted the whole scan.** A version component
+   with thousands of digits (`requests==999…9.0`, likewise npm) hit
+   Python's int-conversion limit and killed the run with an error
+   instead of a verdict. Components over ten digits now parse as
+   "not a concrete version" and the rest of the scan proceeds.
+3. **Parenthesised `requires_dist` pins were never checked.**
+   `requests (==2.31.0)` — the legacy form PyPI metadata can still
+   carry — parsed to spec `(==2.31.0)`, which no operator matched, so
+   Round 6's claim that the check runs over `requires_dist` missed
+   those pins. The parentheses are now stripped in
+   `parse_requirement`.
+4. **npm exact pins written `=1.2.3` were never checked.** Valid
+   semver, previously unrecognised; now treated as the exact pin it
+   is.
+5. **De-duplication could hide a pin behind an open range.** The
+   first manifest in walk order won per (ecosystem, name), so a root
+   `requests>=2.0` silently hid a `requests==2.31.0` pin in a
+   sub-manifest from the outdated check. A spec naming a concrete
+   version now wins over an open range.
+6. **Registry fetch had no total deadline.** The 5 s socket timeout
+   is per-recv, so a slow-drip body could hold a query open
+   indefinitely. The body is now read in chunks against a monotonic
+   deadline (30 s at the default timeout), on top of the size cap.
+
+Observed, deliberately not changed: a PEP 440 epoch transition
+(`==2.0` pinned, latest `1!1.0`) is not flagged, because epochs are
+dropped before comparison; compound specs with an exact clause
+(`==2.31.0,<3`) are still skipped as ranges. Self-scan is 91/Trusted
+(the signed-commits low now fires as sampled history reached five
+commits; it was 94 when history was shorter).
+
 ## Verdict
 
-**Pass.** 54 unit tests green. Adversarial cases above pass. No secret
+**Pass.** 59 unit tests green. Adversarial cases above pass. No secret
 value leaks into text, JSON, or Markdown output in any tested case.
 Known limits are stated in the README: pattern-plus-entropy secret
 detection is not proof of absence, typosquat flags are signals, and

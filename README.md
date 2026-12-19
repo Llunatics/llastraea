@@ -138,7 +138,10 @@ end with a deduplicated remediation checklist.
   the version a manifest names — an exact pin, a compatible-release
   clause (`~=`), or an npm caret/tilde/exact range — against the latest
   registry release, and flag major/minor lag only; patch lag is not
-  reported. Open ranges (`>=2.0`, `*`) are skipped because they install
+  reported. Minor lag is only flagged when the spec is actually bound
+  at the minor (`==2.31.0`, `~=2.31.0`, `~1.2.3`, `^0.2.3`): `~=2.31`
+  and `^17.0.2` already install the newest minor in their major.
+  Open ranges (`>=2.0`, `*`) are skipped because they install
   newer releases anyway, so the check says nothing about what a
   lockfile actually resolved. A dependency that cannot be checked
   (offline, private package, registry error) is counted in the trial
